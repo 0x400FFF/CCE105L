@@ -40,46 +40,29 @@ class Loan {
   }
 }
 
-// Prefix tree over the words of every title.
-// A node reached by prefix p stores the ISBNs of books having a word that starts with p.
-class TitleTrie {
-  private static class Node {
-    final Map<Character, Node> next = new HashMap<>();
-    final Set<String> isbns = new HashSet<>();
-  }
-
-  private final Node root = new Node();
-
-  void insertWord(String word, String isbn) {
-    Node cur = root;
-    for (char c : word.toLowerCase().toCharArray()) {
-      cur = cur.next.computeIfAbsent(c, k -> new Node());
-      cur.isbns.add(isbn);
-    }
-  }
-
-  Set<String> isbnsWithPrefix(String prefix) {
-    Node cur = root;
-    for (char c : prefix.toLowerCase().toCharArray()) {
-      cur = cur.next.get(c);
-      if (cur == null) return Collections.emptySet();
-    }
-    return cur.isbns;   // internal set: callers must copy before modifying
-  }
-}
-
 class LibraryModel {
   static final DateTimeFormatter DATE =
     DateTimeFormatter.ofPattern("MM/dd/uuuu").withResolverStyle(ResolverStyle.STRICT);
   static final int LOAN_DAYS = 14;
 
-  private final Map<String, Book> books = new HashMap<>();                   // O(1) ISBN lookup
-  private final TitleTrie titleIndex = new TitleTrie();                      // O(m) prefix search
-  private final TreeMap<String, String> members = new TreeMap<>();           // sorted IDs
-  private final Map<Integer, Loan> loansById = new HashMap<>();              // O(1) return
-  private final Map<String, Set<Integer>> loansByMember = new HashMap<>();   // O(1) has-loans
-  private final TreeSet<Loan> loansByDue = new TreeSet<>(                    // earliest due first
-    Comparator.comparing((Loan l) -> l.due).thenComparingInt(l -> l.id));
+  // HashMap: ISBN -> book, average O(1) lookup
+  private final HashMap<String, Book> books = new HashMap<>();
+
+  // TreeMap: title word -> ISBNs of books with that word, sorted so prefixes form a range
+  private final TreeMap<String, Set<String>> wordIndex = new TreeMap<>();
+
+  // TreeMap: member ID -> name, kept in ID order
+  private final TreeMap<String, String> members = new TreeMap<>();
+
+  // HashMap: loan number -> loan, average O(1) lookup for returns
+  private final HashMap<Integer, Loan> loansById = new HashMap<>();
+
+  // HashMap: member ID -> number of active loans, O(1) check before removal
+  private final HashMap<String, Integer> loanCounts = new HashMap<>();
+
+  // TreeMap: due date -> LinkedList of loans due that day, earliest date first
+  private final TreeMap<LocalDate, LinkedList<Loan>> loansByDue = new TreeMap<>();
+
   private int nextLoanId = 1;
 
   // ---------- books ----------
@@ -99,7 +82,9 @@ class LibraryModel {
       return false;
     }
     books.put(isbn, new Book(isbn, title, author, year, copies));
-    for (String word : title.split("\\s+")) titleIndex.insertWord(word, isbn);
+    for (String word : title.toLowerCase().split("\\s+")) {
+      wordIndex.computeIfAbsent(word, k -> new HashSet<>()).add(isbn);
+    }
     return true;
   }
 
@@ -111,18 +96,25 @@ class LibraryModel {
     return books.values();
   }
 
+  // Each typed word must be the start of some word in the title.
   List<Book> searchTitle(String query) {
     String[] tokens = query.trim().toLowerCase().split("\\s+");
-    Set<String> hits = null;
+    Set<String> result = null;
     for (String t : tokens) {
-      Set<String> s = titleIndex.isbnsWithPrefix(t);
-      if (hits == null) hits = new HashSet<>(s);
-      else hits.retainAll(s);
+      // all index words from t up to (but not including) t followed by the largest character
+      Set<String> matches = new HashSet<>();
+      for (Set<String> isbns : wordIndex.subMap(t, true, t + '\uffff', false).values()) {
+        matches.addAll(isbns);
+      }
+      if (result == null) result = matches;
+      else result.retainAll(matches);
     }
-    List<Book> result = new ArrayList<>();
-    if (hits != null) for (String isbn : hits) result.add(books.get(isbn));
-    result.sort(Comparator.comparing((Book b) -> b.title));
-    return result;
+    List<Book> out = new ArrayList<>();
+    if (result != null) {
+      for (String isbn : result) out.add(books.get(isbn));
+    }
+    out.sort(Comparator.comparing((Book b) -> b.title));
+    return out;
   }
 
   // ---------- members ----------
@@ -142,7 +134,6 @@ class LibraryModel {
     if (activeLoanCount(id) > 0)
       throw new IllegalStateException("Member still has borrowed books.");
     members.remove(id);
-    loansByMember.remove(id);
   }
 
   Map<String, String> allMembers() {
@@ -150,8 +141,7 @@ class LibraryModel {
   }
 
   int activeLoanCount(String memberId) {
-    Set<Integer> s = loansByMember.get(memberId);
-    return s == null ? 0 : s.size();
+    return loanCounts.getOrDefault(memberId, 0);
   }
 
   // ---------- loans ----------
@@ -169,8 +159,8 @@ class LibraryModel {
     book.availableCopies--;
     Loan loan = new Loan(nextLoanId++, memberId, isbn, due);
     loansById.put(loan.id, loan);
-    loansByMember.computeIfAbsent(memberId, k -> new HashSet<>()).add(loan.id);
-    loansByDue.add(loan);
+    loanCounts.merge(memberId, 1, Integer::sum);
+    loansByDue.computeIfAbsent(due, k -> new LinkedList<>()).add(loan);
     return loan;
   }
 
@@ -178,19 +168,27 @@ class LibraryModel {
     Loan loan = loansById.remove(loanId);
     if (loan == null)
       throw new IllegalArgumentException("Loan not found.");
-    loansByDue.remove(loan);
-    loansByMember.get(loan.memberId).remove(loanId);
+
+    LinkedList<Loan> sameDay = loansByDue.get(loan.due);
+    sameDay.remove(loan);
+    if (sameDay.isEmpty()) loansByDue.remove(loan.due);
+
+    loanCounts.computeIfPresent(loan.memberId, (k, v) -> v == 1 ? null : v - 1);
     books.get(loan.isbn).availableCopies++;
   }
 
+  // All active loans, earliest due date first.
   List<Loan> activeLoans() {
-    return new ArrayList<>(loansByDue);
+    List<Loan> out = new ArrayList<>();
+    for (LinkedList<Loan> sameDay : loansByDue.values()) out.addAll(sameDay);
+    return out;
   }
 
-  // Loans due strictly before `today` are overdue.
+  // Loans due strictly before today.
   List<Loan> overdueLoans(LocalDate today) {
-    Loan probe = new Loan(Integer.MIN_VALUE, "", "", today);
-    return new ArrayList<>(loansByDue.headSet(probe));
+    List<Loan> out = new ArrayList<>();
+    for (LinkedList<Loan> sameDay : loansByDue.headMap(today).values()) out.addAll(sameDay);
+    return out;
   }
 }
 
@@ -530,6 +528,7 @@ public class LibraryManagementSystem extends JFrame {
 
   private void refreshLoans() {
     LocalDate today = LocalDate.now();
+    Set<Loan> overdue = new HashSet<>(lib.overdueLoans(today));
     loansModel.setRowCount(0);
     for (Loan l : lib.activeLoans()) {
       Book b = lib.findByIsbn(l.isbn);
@@ -539,7 +538,7 @@ public class LibraryManagementSystem extends JFrame {
                           l.isbn,
                           b.title,
                           l.due.format(LibraryModel.DATE),
-                          l.due.isBefore(today) ? "OVERDUE" : "On time"
+                          overdue.contains(l) ? "OVERDUE" : "On time"
                         });
     }
   }
